@@ -38,6 +38,10 @@ LIB_URL = "https://qianchuan.jinritemai.com/tools/creative-management/video-libr
 TAG_URL = "https://qianchuan.jinritemai.com/tools/creative-management/tag-library"
 REPORT = ROOT / "_千川标签清单.json"
 
+# 同目录的公用模块：解 evaluate 的 5000 字节截断
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mcp_result import TruncatedResult, unwrap   # noqa: E402
+
 PAGE_SIZE = 20        # 视频库每页 20 条
 TAG_CAP = 10          # 单次批量「添加标签」上限（弹窗写 已选 0/10）
 # 千川硬限制：标签名**最多 10 个字**（超了「确定」直接禁用，
@@ -64,9 +68,8 @@ def ev(sess, page: int, code: str) -> str:
     需要把字符串/数组直接拼进代码体里。
     """
     out = sess.call("evaluate", {"page": page, "code": code})
-    keep = [ln for ln in out.split("\n")
-            if not ln.startswith("[UNTRUSTED") and not ln.startswith("[END_UNTRUSTED")]
-    return "\n".join(keep).strip()
+    # 结果过大时 MCP 会在 5000 字节处截断，unwrap 会改读落盘文件
+    return unwrap(out)
 
 
 def L(v) -> str:

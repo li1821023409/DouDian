@@ -47,6 +47,10 @@ LIB_PATH = "/tools/creative-management/video-library"
 LIB_FALLBACK = "https://qianchuan.jinritemai.com/tools/creative-management/video-library"
 REPORT = ROOT / "_千川上传清单.json"
 
+# 同目录的公用模块：解 evaluate 的 5000 字节截断
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mcp_result import TruncatedResult, unwrap   # noqa: E402
+
 
 def _load_session_cls():
     """复用 doudian_export.py 的 McpSession（登录态、SSE 解析、重连）。"""
@@ -64,11 +68,9 @@ McpSession = _load_session_cls()
 # 页面侧 JS
 # --------------------------------------------------------------------------
 # 剥离 MCP 给页面内容套的「不可信」标记
+# 同时处理 evaluate 结果超过 5000 字节被截断的情况（见 mcp_result.py）
 def ev(sess, page: int, js: str) -> str:
-    out = sess.call("evaluate", {"page": page, "func": js})
-    keep = [ln for ln in out.split("\n")
-            if not ln.startswith("[UNTRUSTED") and not ln.startswith("[END_UNTRUSTED")]
-    return "\n".join(keep).strip()
+    return unwrap(sess.call("evaluate", {"page": page, "func": js}))
 
 
 HOOK_JS = r"""() => {
@@ -114,7 +116,8 @@ DRAWER_JS = r"""() => {
     const uploading = t.includes("取消上传") || /\d+%/.test(t);
     const bad = !uploading && /(上传失败|失败|审核不通过)/.test(t);
     const pct = (t.match(/(\d+)%/) || [null, ""])[1];
-    return {name, uploading, bad, percent: pct, text: t.slice(0, 140)};
+    // text 只留很短一段：这串是整个结果最容易撑爆 5000 字节上限的部分
+    return {name, uploading, bad, percent: pct, text: t.slice(0, 60)};
   });
   const btn = {};
   [...dw.querySelectorAll("button")].forEach(b => {
@@ -128,7 +131,13 @@ DRAWER_JS = r"""() => {
 }"""
 
 LIB_NAMES_JS = r"""() => {
-  const names = [...document.querySelectorAll("tr")].map(r => {
+  // 只读主列表！右侧「上传视频」抽屉里也有一个 table，
+  // 抽屉开着的时候 document.querySelectorAll("tr") 会把待上传的行也读进来，
+  // 于是「库里已有」被虚增（实测 36 被读成 54），导致该传的判定成已传。
+  const tables = [...document.querySelectorAll("table")]
+    .filter(t => !t.closest(".ovui-drawer__wrap"));
+  const rows = tables.flatMap(t => [...t.querySelectorAll("tbody tr")]);
+  const names = rows.map(r => {
     const m = (r.innerText || "").match(/([^\s]+\.mp4)/);
     return m ? m[1] : null;
   }).filter(Boolean);
@@ -163,7 +172,11 @@ SELECT_ALL_JS = r"""() => {
 
 AUDIT_JS = r"""() => {
   const out = [];
-  [...document.querySelectorAll("tr")].forEach(r => {
+  // 同样只读主列表：抽屉里的行也带 .mp4，会把状态统计串成「未知」一堆
+  const tables = [...document.querySelectorAll("table")]
+    .filter(t => !t.closest(".ovui-drawer__wrap"));
+  const rows = tables.flatMap(t => [...t.querySelectorAll("tbody tr")]);
+  rows.forEach(r => {
     const t = (r.innerText || "").replace(/\s+/g, " ").trim();
     if (!t.includes(".mp4")) return;
     const name = (t.match(/([^\s]+\.mp4)/) || [null, ""])[1];
@@ -353,7 +366,8 @@ def goto_page(sess, page: int, n: int) -> str:
     return ev(sess, page, GOTO_PAGE_JS.replace("__N__", str(n)))
 
 
-PAGE_SIZE = 20          # 视频库列表每页 20 条（实测）
+# 每页行数不固定（实测 12 行，窗口不同还会变），所以不硬编码：
+# 以页面上的「共 N 条记录」为准，翻到「没有新名字加入」为止。
 
 
 def read_stable(sess, page: int, tries: int = 8, gap: float = 1.0) -> dict:
@@ -375,68 +389,111 @@ def read_stable(sess, page: int, tries: int = 8, gap: float = 1.0) -> dict:
     return last or {"names": [], "total": ""}
 
 
-def library_names(sess, page: int, timeout: int = 90) -> set[str]:
+def read_after_turn(sess, page: int, prev: set[str], timeout: float = 15.0) -> list[str]:
+    """翻页后等列表**真的换掉**再读。
+
+    列表是异步渲染的：点完页码立刻读，拿到的往往还是上一页的 12 行；
+    而 read_stable 看到「连续两次都是 12 行」就以为是稳定了，于是误判成了末页
+    （实测 32 条只读到 24 条）。所以这里必须等到内容与上一页不同为止。
+    """
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        d = read_stable(sess, page, tries=3, gap=0.8)
+        cur = d.get("names") or []
+        if cur and set(cur) != prev:
+            return cur
+        time.sleep(1.0)
+    return []
+
+
+def library_names(sess, page: int, timeout: int = 120) -> set[str]:
     """读库内已有素材名（**跨页**），作为去重基准。
 
-    三个坑都踩过：
-    1. 列表异步渲染，刚进页面就抓会拿到半截（「共 16 条」只读到 9 条）；
-    2. 列表每页只有 20 条，只读第一页的话，第 2 页起的老素材会被当成新素材重传；
-    3. 上一次调用可能把页面停在末页，所以每次都必须先回第 1 页再读。
+    四个坑都踩过：
+    1. 列表异步渲染，刚进页面就抓会拿到半截；
+    2. 抽屉开着时 document 里的 tr 会混进待上传的行，名字虚增（见 LIB_NAMES_JS）；
+    3. 每页行数不固定（实测 12 行），不能按固定页大小判断末页；
+    4. 翻页是异步的，点完就读会读到上一页 -> 误判末页，后半库被当新素材重传。
+    所以：以「共 N 条记录」为准，并等翻页内容真的变了才继续。
     """
     deadline = time.time() + timeout
     names: set[str] = set()
     goto_page(sess, page, 1)
     time.sleep(2)
+
+    d = read_stable(sess, page, tries=10)
+    cur = d.get("names") or []
+    m = re.search(r"共\s*(\d+)\s*条", d.get("total") or "")
+    total = int(m.group(1)) if m else 0
+    names |= set(cur)
     pageno = 1
+
     while time.time() < deadline:
-        d = read_stable(sess, page)
-        cur = d.get("names") or []
-        m = re.search(r"共\s*(\d+)\s*条", d.get("total") or "")
-        total = int(m.group(1)) if m else 0
-        if not cur:
-            time.sleep(1)
-            continue
-        names |= set(cur)
         if total and len(names) >= total:
-            return names
-        if len(cur) < PAGE_SIZE:          # 末页
-            return names
+            break
+        prev = set(cur)
         if goto_page(sess, page, pageno + 1) != "ok":
-            return names
+            break                                   # 没有下一页了
+        nxt = read_after_turn(sess, page, prev)
+        if not nxt:
+            break                                   # 翻页没生效
         pageno += 1
-        time.sleep(2.5)
+        names |= set(nxt)
+        cur = nxt
+        if len(names) > total > 0:
+            break
     return names
 
 
-def audit_rows(sess, page: int, timeout: int = 90) -> list[dict]:
-    """逐页读审核状态（列表分页，只看第一页会漏掉后面的素材）。"""
+def audit_rows(sess, page: int, timeout: int = 120) -> list[dict]:
+    """逐页读审核状态（列表分页，只看第一页会漏掉后面的素材）。
+
+    翻页同样是异步的，必须用 read_after_turn 等内容换掉再读。
+    """
     deadline = time.time() + timeout
-    rows: list[dict] = []
+
+    def read_status() -> list[dict]:
+        miss = 0
+        while miss < 3:
+            try:
+                got = json.loads(ev(sess, page, AUDIT_JS) or "[]")
+            except json.JSONDecodeError as e:
+                # 以前这里直接 continue，「审核状态分布」永远空白还以为是没数据
+                miss += 1
+                last = e
+                time.sleep(1)
+                continue
+            if got:
+                return got
+            miss += 1
+            last = "空列表"
+            time.sleep(1)
+        raise RuntimeError(f"审核状态连续 3 次读不到（{last}）")
+
     goto_page(sess, page, 1)
     time.sleep(2)
+
+    rows: list[dict] = []
+    d = read_stable(sess, page, tries=10)
+    cur = d.get("names") or []
+    m = re.search(r"共\s*(\d+)\s*条", d.get("total") or "")
+    total = int(m.group(1)) if m else 0
+    rows.extend(read_status())
     pageno = 1
+
     while time.time() < deadline:
-        read_stable(sess, page)
-        try:
-            got = json.loads(ev(sess, page, AUDIT_JS) or "[]")
-        except json.JSONDecodeError:
-            time.sleep(1)
-            continue
-        if not got:
-            time.sleep(1)
-            continue
-        rows.extend(got)
-        d = read_page(sess, page) or {}
-        m = re.search(r"共\s*(\d+)\s*条", d.get("total") or "")
-        total = int(m.group(1)) if m else 0
         if total and len(rows) >= total:
-            return rows
-        if len(got) < PAGE_SIZE:
-            return rows
+            break
+        prev = set(cur)
         if goto_page(sess, page, pageno + 1) != "ok":
-            return rows
+            break
+        nxt = read_after_turn(sess, page, prev)
+        if not nxt:
+            break
         pageno += 1
-        time.sleep(2.5)
+        cur = nxt
+        rows.extend(read_status())
+    return rows
     return rows
 
 
@@ -485,6 +542,26 @@ def attach_input(sess, page: int) -> str:
 
 def drawer_state(sess, page: int) -> dict:
     return json.loads(ev(sess, page, DRAWER_JS))
+
+
+def reset_drawer(sess, page: int) -> None:
+    """把上传抽屉恢复到干净状态（刷新页面）。
+
+    上一次运行如果中途崩了（比如 evaluate 结果被截断），抽屉里会留下
+    一批「已上传但没提交」的文件。直接复用这个抽屉再往里加，最后一次性
+    提交，就会把残留文件一并塞进视频库，产生重复素材（2026-10-29 遇到）。
+    抽屉里的行是内存态，刷新页面是唯一可靠的丢弃方式。
+    """
+    url = LIB_FALLBACK
+    try:
+        cur = (ev(sess, page, "() => location.href") or "").strip().strip('"')
+        if cur.startswith("http"):
+            url = cur
+    except (RuntimeError, TruncatedResult):
+        pass
+    sess.call("navigate", {"page": page, "url": url})
+    time.sleep(7)
+    dismiss_popups(sess, page)
 
 
 def upload_files(sess, page: int, ref: str, files: list[Path]) -> None:
@@ -541,15 +618,68 @@ def collect(root: Path) -> list[Path]:
     return files
 
 
-def run_tagging() -> int:
+def run_tagging(only: str = "") -> int:
     """上传完顺手打标签（按商品名建标签 → 给对应视频打上）。
 
     工作流里只跑 qianchuan_upload.py 一个命令，标签也不会漏；
-    不想打标签就加 --no-tag。
+    不想打标签就加 --no-tag。传 only 则只处理这一个商品。
     """
-    print(f"\n{'=' * 56}\n▶ 按商品打标签（qianchuan_tag.py）\n{'=' * 56}", flush=True)
-    return subprocess.run([sys.executable, str(SCRIPTS / "qianchuan_tag.py")],
-                          cwd=str(PROJ)).returncode
+    title = f"「{only}」" if only else "（全部商品）"
+    print(f"\n{'=' * 56}\n▶ 按商品打标签 {title}（qianchuan_tag.py）\n{'=' * 56}", flush=True)
+    cmd = [sys.executable, str(SCRIPTS / "qianchuan_tag.py")]
+    if only:
+        cmd += ["--only", only]
+    return subprocess.run(cmd, cwd=str(PROJ)).returncode
+
+
+def run_per_product(root: Path, todo: list[Path], args) -> int:
+    """一个商品传完 + 打完标签，再动下一个。
+
+    为什么必须拆开（2026-10-29 用户要求 + 实际踩坑）：
+    1. 一次性把所有商品塞进同一个上传抽屉，行数会累积到几十行，
+       evaluate 结果轻松突破 5000 字节上限（第 4 批就是因此崩的）；
+    2. 抽屉里堆太多、一次勾选提交，容易触到千川的数量限制；
+    3. 崩一次全部白费——前面传的因为没提交也一起丢。
+    改成按商品串行：每个商品单独一次「上传 → 提交 → 打标签」，互不牵连。
+    """
+    by_prod: dict[str, list[Path]] = {}
+    for f in todo:
+        by_prod.setdefault(f.parent.name, []).append(f)
+
+    print(f"按商品分 {len(by_prod)} 组，逐组执行「上传 → 提交 → 打标签 → 下一个」：")
+    for prod, fs in by_prod.items():
+        print(f"  · {prod}：{len(fs)} 个")
+
+    me = str(Path(__file__).resolve())
+    bad_products = []
+    for gi, (prod, fs) in enumerate(by_prod.items(), 1):
+        print(f"\n{'=' * 56}\n[{gi}/{len(by_prod)}] 商品：{prod}（{len(fs)} 个）\n"
+              f"{'=' * 56}", flush=True)
+        rc = subprocess.run(
+            [sys.executable, me, "--root", str(root), "--product", prod,
+             "--no-tag", "--batch", str(args.batch),
+             "--timeout", str(args.timeout)],
+            cwd=str(PROJ)).returncode
+        if rc != 0:
+            print(f"  ✗ 「{prod}」上传未完成（退出码 {rc}），继续下一个；"
+                  "全部跑完后再跑一次本脚本即可只补缺失的")
+            bad_products.append(prod)
+        if not args.no_tag:
+            if run_tagging(prod) != 0:
+                print(f"  ⚠ 「{prod}」打标签失败，可单独重跑："
+                      f"python scripts\\qianchuan_tag.py --only \"{prod}\"")
+                if prod not in bad_products:
+                    bad_products.append(prod)
+
+    print(f"\n{'=' * 56}")
+    if bad_products:
+        print(f"⚠ 有 {len(bad_products)} 个商品未完成：")
+        for p in bad_products:
+            print(f"  ✗ {p}")
+        print("重跑本脚本即可只补缺失的（库里已有的会自动跳过）")
+        return 1
+    print(f"✓ 全部完成：{len(by_prod)} 个商品、共 {len(todo)} 个视频已上传并打好标签")
+    return 0
 
 
 def main() -> int:
@@ -563,6 +693,11 @@ def main() -> int:
     ap.add_argument("--timeout", type=int, default=1800, help="单批等待上限（秒）")
     ap.add_argument("--no-tag", action="store_true",
                     help="上传完不打标签（默认会调用 qianchuan_tag.py 按商品打标签）")
+    ap.add_argument("--product", default="",
+                    help="只处理这一个商品文件夹（内部用；给 --per-product 拆进程时传）")
+    ap.add_argument("--one-shot", action="store_true",
+                    help="不按商品拆开，所有待传视频一次性塞进同一个抽屉提交"
+                         "（默认是逐商品串行：传完一个、打好标签、再传下一个）")
     args = ap.parse_args()
 
     root = Path(args.root)
@@ -597,6 +732,11 @@ def main() -> int:
     skip = len(collect(root)) - len(todo)
     if args.limit:
         todo = todo[:args.limit]
+    if args.product:                       # 子进程模式：只处理指定商品
+        todo = [p for p in todo if p.parent.name == args.product]
+        if not todo:
+            print(f"「{args.product}」没有待上传的视频（库里已有）")
+            return 0
 
     print(f"本地视频 {len(collect(root))} 个｜库里已有跳过 {skip} 个｜待上传 {len(todo)} 个")
     if not todo:
@@ -618,12 +758,34 @@ def main() -> int:
         print("\n[dry-run] 未上传任何文件。")
         return 0
 
+    # 默认按商品串行：传完一个商品就提交并打标签，再进下一个
+    if not args.product and not args.one_shot:
+        return run_per_product(root, todo, args)
+
     # 打开抽屉并让 file input 落地
     open_drawer(sess, page)
     attach_input(sess, page)
+
+    # 开跑前必须确认抽屉是空的：残留行会被一起提交，形成重复素材
+    try:
+        st0 = drawer_state(sess, page)
+    except (TruncatedResult, json.JSONDecodeError, RuntimeError) as e:
+        print(f"⚠ 读不到抽屉状态（{type(e).__name__}），先刷新清空再来")
+        st0 = {"total": -1}
+    if st0.get("total"):
+        print(f"⚠ 抽屉里残留 {st0['total']} 条（上次中断未提交的文件），先清空")
+        reset_drawer(sess, page)
+        open_drawer(sess, page)
+        attach_input(sess, page)
+        st0 = drawer_state(sess, page)
+        if st0.get("total"):
+            print("✗ 清不掉残留，请手动关掉「上传视频」面板后重跑本脚本")
+            return 1
+        print("✓ 抽屉已清空，开始上传\n")
     print("上传面板就绪\n")
 
     done, failed = [], []
+    read_lost = 0          # 读不到上传状态、但文件已投喂的批次
     t0 = time.time()
     for i in range(0, len(todo), args.batch):
         chunk = todo[i:i + args.batch]
@@ -641,7 +803,17 @@ def main() -> int:
             ref = attach_input(sess, page)
             upload_files(sess, page, ref, chunk)
 
-        st = wait_batch(sess, page, len(done) + len(chunk), args.timeout)
+        try:
+            st = wait_batch(sess, page, len(done) + len(chunk), args.timeout)
+        except (TruncatedResult, json.JSONDecodeError, RuntimeError) as e:
+            # 读状态失败 ≠ 上传失败。文件已经投喂进抽屉了，这里绝不能直接退出——
+            # 2026-10-29 就是因为这个异常没人接，整个脚本崩在第 4 批，
+            # confirm() 没执行，前面上传的也一起丢了。
+            print(f"  ⚠ 读取上传状态失败：{type(e).__name__}: {str(e)[:90]}")
+            print("    这批按「已投喂、待提交」处理，最后统一提交后按库回读核对")
+            done.extend(chunk)
+            read_lost += 1
+            break
         items = st.get("items", [])
         names = {it["name"] for it in items}
         bad = {it["name"] for it in items if it.get("bad")}
@@ -654,11 +826,23 @@ def main() -> int:
                 failed.append({"file": str(f), "reason": "未出现在上传列表"})
 
     # 提交前：确认所有行都被勾上（个别文件传完后不会自动勾选，未勾的不会被提交）
-    st = drawer_state(sess, page)
+    try:
+        st = drawer_state(sess, page)
+    except (TruncatedResult, json.JSONDecodeError, RuntimeError) as e:
+        print(f"  ⚠ 读不到抽屉状态（{type(e).__name__}），直接尝试全选并提交")
+        st = {}
+    if not st.get("open"):
+        print("✗ 上传抽屉不见了，本次没有提交任何文件")
+        return 1
     if st.get("selected", 0) < st.get("total", 0):
         print(f"勾选 {st.get('selected')}/{st.get('total')}，补勾全选")
         ev(sess, page, SELECT_ALL_JS)
         time.sleep(1)
+    else:
+        # 状态没读到也补勾一次，宁可多勾不要漏提交
+        if not st.get("total"):
+            ev(sess, page, SELECT_ALL_JS)
+            time.sleep(1)
     time.sleep(2)
 
     r = confirm(sess, page)
@@ -683,12 +867,21 @@ def main() -> int:
     if len(landed) != len(done):
         print(f"核对：{len(done)} 个已提交，库里实际新增 {len(landed)} 个")
     done = landed
+
+    # 批次是否被中途打断：没投喂过的文件必须算失败，否则又会「显示完成」
+    touched = {str(f) for f in done} | {x["file"] for x in failed}
+    leftover = [f for f in todo if str(f) not in touched]
+    for f in leftover:
+        failed.append({"file": str(f), "reason": "批次中断，未上传"})
     elapsed = time.time() - t0
+
+    ok_all = not failed and len(done) == len(todo)
 
     REPORT.write_text(json.dumps({
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "submitted": len(done), "failed": failed,
-        "skipped_existing": skip,
+        "planned": len(todo), "submitted": len(done), "failed": failed,
+        "skipped_existing": skip, "read_lost_batches": read_lost,
+        "complete": ok_all,
         "elapsed_min": round(elapsed / 60, 1),
         "confirm": r,
     }, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -699,8 +892,18 @@ def main() -> int:
     print(f"清单：{REPORT}")
     print(f"{'=' * 56}")
     if failed:
-        for f in failed[:8]:
+        for f in failed[:10]:
             print(f"  ✗ {Path(f['file']).name}：{f['reason']}")
+        if len(failed) > 10:
+            print(f"  … 另有 {len(failed) - 10} 个，见清单 json")
+
+    # 结论必须唯一、明确：只有全部入库才说完成
+    if ok_all:
+        print(f"\n✓ 全部完成：{len(done)}/{len(todo)} 个已入库"
+              f"（库里原本已有 {skip} 个，已跳过）")
+    else:
+        print(f"\n⚠ 未完成：计划 {len(todo)} 个，入库 {len(done)} 个，"
+              f"失败/未确认 {len(failed)} 个 —— 重跑本脚本即可只补缺失的")
 
     # 上传完顺手打标签：工作流里只跑这一个脚本，标签也不会漏
     if done and not args.no_tag:
@@ -709,7 +912,7 @@ def main() -> int:
                   "可单独重跑：qianchuan_tag.py")
             return 2
 
-    return 1 if failed else 0
+    return 0 if ok_all else 1
 
 
 if __name__ == "__main__":

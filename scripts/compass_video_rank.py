@@ -24,6 +24,8 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(__file__))
 
+from mcp_result import unwrap   # noqa: E402  解 evaluate 的 5000 字节截断
+
 # doudian_export.py 与本脚本同目录（都只在仓库 scripts\ 下，技能目录不再放脚本）
 _DEX_CANDIDATES = [
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "doudian_export.py"),
@@ -129,14 +131,8 @@ def js_eval(sess, page, func):
     这里剥掉两行标记与提示，返回纯 JSON 文本。
     """
     out = sess.call("evaluate", {"page": page, "func": func})
-    # 去掉 [UNTRUSTED...] 开头的提示行（到第一个换行前）
-    lines = out.split("\n")
-    cleaned = []
-    for line in lines:
-        if line.startswith("[UNTRUSTED_PAGE_CONTENT") or line.startswith("[END_UNTRUSTED"):
-            continue
-        cleaned.append(line)
-    text = "\n".join(cleaned).strip()
+    # 结果超过 5000 字节会被 MCP 截断，unwrap 会改读落盘文件（见 mcp_result.py）
+    text = unwrap(out)
     # 若仍有 untrusted 提示单行包裹，去掉非 JSON 前缀
     m = re.search(r"[{\[].*[}\]]", text, re.S)
     return m.group(0) if m else text
