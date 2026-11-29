@@ -55,6 +55,8 @@ FFPROBE = FFDIR / "ffprobe.exe"
 
 # ---- 千川规格常量 ----------------------------------------------------------
 MIN_BITRATE = 516_000            # 码率下限 516kbps
+DEFAULT_GPU_BITRATE = 2_500_000  # 硬件编码（h264_mf 只吃固定码率）的默认目标码率
+                                 # 720x1280 下人眼已看不出压缩痕迹；千川下限只要 516k
 MAX_BYTES = 1000 * 1024 * 1024   # 体积上限 1000M
 MIN_DUR = 4.0
 MAX_DUR = 300.0
@@ -188,29 +190,50 @@ def pick_target(info: dict, kind: str) -> tuple[int, int]:
 
 
 # ---- 转码 -----------------------------------------------------------------
-def build_vf(target: tuple[int, int]) -> str:
-    """等比缩放后居中补黑边，保证不裁掉画面内容。"""
+def build_vf(target: tuple[int, int], flags: str = "lanczos",
+             fmt: str | None = None) -> str:
+    """等比缩放后居中补黑边，保证不裁掉画面内容。
+
+    flags 决定缩放算法：lanczos 最清晰但最费 CPU；走 GPU 编码时用 bicubic
+    （放大场景肉眼差别极小，CPU 开销低一个量级）。
+    fmt 给硬件编码用：Media Foundation 的硬件 MFT 只吃 NV12，不转格式会
+    直接报 format negotiation failed。
+    """
     w, h = target
-    return (f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,"
-            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
+    vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags={flags},"
+          f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
+    if fmt:
+        vf += f",format={fmt}"
+    return vf
+
+
+def scaled_flags(enc: str) -> str:
+    # 走硬件编码时缩放用 bicubic：放大场景肉眼无差，CPU 开销比 lanczos 低一个量级
+    return "bicubic" if enc in ("nvenc", "mf") else "lanczos"
+
+
+def in_args(enc: str) -> list[str]:
+    """输入侧参数：解码也丢给显卡，CPU 只剩缩放那一小段。
+
+    nvenc 走 CUDA；mf 走 D3D11VA（不写 -hwaccel_output_format，ffmpeg 会自动
+    把帧下载回内存，普通 scale/pad 滤镜照常可用）。
+    """
+    if enc == "nvenc":
+        return ["-hwaccel", "cuda"]
+    if enc == "mf":
+        return ["-hwaccel", "d3d11va"]
+    return []
 
 
 def run_ffmpeg(src: Path, dst: Path, vf: str, info: dict,
-               crf: int, force_bitrate: int | None) -> tuple[bool, str]:
-    cmd = [str(FFMPEG), "-y", "-hide_banner", "-loglevel", "error",
-           "-i", str(src), "-map", "0:v:0"]
+               crf: int, force_bitrate: int | None,
+               enc: str = "libx264", threads: int = 0) -> tuple[bool, str]:
+    cmd = [str(FFMPEG), "-y", "-hide_banner", "-loglevel", "error"]
+    cmd += in_args(enc)
+    cmd += ["-i", str(src), "-map", "0:v:0"]
     if info.get("has_audio"):
         cmd += ["-map", "0:a:0"]
-    cmd += ["-vf", vf,
-            "-c:v", "libx264", "-preset", "medium", "-profile:v", "high",
-            "-pix_fmt", "yuv420p"]
-    if force_bitrate:
-        # 码率不足或体积超限时改固定码率，minrate 保证稳过 516k 下限
-        cmd += ["-b:v", f"{force_bitrate}", "-minrate", "600k",
-                "-maxrate", f"{int(force_bitrate * 1.5)}",
-                "-bufsize", f"{force_bitrate * 3}"]
-    else:
-        cmd += ["-crf", str(crf)]
+    cmd += ["-vf", vf] + venc_args(enc, crf, force_bitrate, threads)
     if info.get("has_audio"):
         cmd += ["-c:a", "copy"]
     cmd += ["-movflags", "+faststart", str(dst)]
@@ -221,6 +244,88 @@ def run_ffmpeg(src: Path, dst: Path, vf: str, info: dict,
         detail = (r.stderr or "").strip().splitlines()
         return False, detail[-1][:200] if detail else f"ffmpeg 退出码 {r.returncode}"
     return True, ""
+
+
+_NVENC_OK: bool | None = None
+_MF_OK: bool | None = None
+
+
+def _probe_encoder(name: str, extra: list[str] | None = None) -> bool:
+    """跑一次 0.1 秒的空编码判断编码器真能用。
+
+    只看「有没有 N 卡」不够：ffmpeg 的 NVENC 要求驱动版本足够新（这里实测
+    驱动 560.94 vs 需要的 610+ 直接报错），那种情况必须回退，否则整批全废。
+    """
+    try:
+        r = subprocess.run(
+            [str(FFMPEG), "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+             "-i", "color=c=black:s=256x256:d=0.1", *(extra or []),
+             "-c:v", name, "-f", "null", "-"],
+            capture_output=True, text=True, timeout=20)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def nvenc_available() -> bool:
+    global _NVENC_OK
+    if _NVENC_OK is None:
+        _NVENC_OK = _probe_encoder("h264_nvenc")
+    return _NVENC_OK
+
+
+def mf_available() -> bool:
+    """Windows Media Foundation 硬件编码（h264_mf）。不依赖 NVENC API 版本，
+    老驱动也能用，是驱动太旧时唯一不占 CPU 的路径。
+
+    必须带 -hw_encoding 1 + NV12 一起探测：不带这两个就是 Windows 自带的
+    软件编码器，照样吃满 CPU，探到了等于没探。
+    """
+    global _MF_OK
+    if _MF_OK is None:
+        _MF_OK = _probe_encoder("h264_mf", ["-vf", "format=nv12",
+                                            "-hw_encoding", "1"])
+    return _MF_OK
+
+
+def venc_args(enc: str, crf: int, force_br: int | None, threads: int) -> list[str]:
+    """视频编码参数。
+
+    libx264 是软件编码，x264 默认把线程铺满所有核——4 并发就是 4 份满载，
+    机器直接卡死；所以这里必须显式 `-threads` 限流。
+    h264_nvenc / h264_mf 走显卡，CPU 占用几乎为 0，速度快十几倍，是默认路径。
+    """
+    if enc == "mf":
+        # h264_mf 默认是 Windows 自带的**软件**编码器（照样吃满 CPU）；
+        # -hw_encoding 1 才会真正交给显卡，代价是必须 NV12 输入。
+        # 它只吃固定码率，没有 crf/cq 概念；2.5Mbps 对 720x1280 足够，
+        # 也远高于千川 516kbps 的下限。
+        br = force_br or DEFAULT_GPU_BITRATE
+        return ["-c:v", "h264_mf", "-hw_encoding", "1", "-b:v", str(br)]
+
+    if enc == "nvenc":
+        # NVENC 的 -cq ≈ x264 的 -crf，数值偏移 +4 画质相当
+        cq = min(51, max(1, crf + 4))
+        a = ["-c:v", "h264_nvenc", "-preset", "p5", "-profile:v", "high",
+             "-pix_fmt", "yuv420p", "-rc", "vbr"]
+        if force_br:
+            a += ["-b:v", str(force_br), "-maxrate", str(int(force_br * 1.5)),
+                  "-bufsize", str(force_br * 3)]
+        else:
+            a += ["-cq", str(cq), "-b:v", "0"]
+        return a
+
+    a = ["-c:v", "libx264", "-preset", "medium", "-profile:v", "high",
+         "-pix_fmt", "yuv420p"]
+    if threads > 0:
+        a += ["-threads", str(threads)]
+    if force_br:
+        a += ["-b:v", f"{force_br}", "-minrate", "600k",
+              "-maxrate", f"{int(force_br * 1.5)}",
+              "-bufsize", f"{force_br * 3}"]
+    else:
+        a += ["-crf", str(crf)]
+    return a
 
 
 def verify(dst: Path, target: tuple[int, int], src_dur: float) -> tuple[bool, str]:
@@ -241,7 +346,9 @@ def verify(dst: Path, target: tuple[int, int], src_dur: float) -> tuple[bool, st
 
 def process(src: Path, args, info: dict, kind: str, bad: list[str]) -> dict:
     target = pick_target(info, kind)
-    vf = build_vf(target)
+    enc = getattr(args, "encoder_resolved", "libx264")
+    th = getattr(args, "threads_resolved", 0)
+    vf = build_vf(target, scaled_flags(enc), "nv12" if enc == "mf" else None)
     tmp = src.with_name(f"{src.stem}.part.mp4")
 
     # 码率不足或体积超限 → 按体积上限反推码率（留 10% 余量）
@@ -252,21 +359,37 @@ def process(src: Path, args, info: dict, kind: str, bad: list[str]) -> dict:
         force_br = 900_000
 
     t0 = time.time()
-    ok, err = run_ffmpeg(src, tmp, vf, info, args.crf, force_br)
+    ok, err = run_ffmpeg(src, tmp, vf, info, args.crf, force_br, enc, th)
 
     # 音频 copy 失败（少见，比如源音轨不是 AAC）时退回重编码音频
     if not ok and info.get("has_audio") and ("aac" in err.lower() or "audio" in err.lower()):
-        ok, err = run_ffmpeg_aac(src, tmp, vf, info, args.crf, force_br)
+        ok, err = run_ffmpeg_aac(src, tmp, vf, info, args.crf, force_br, enc, th)
         if ok:
             err = ""
 
     if not ok:
-        tmp.unlink(missing_ok=True)
-        return dict(file=str(src), status="failed", reason=f"转码失败：{err}",
-                    target=f"{target[0]}x{target[1]}")
+        # 硬件编码起不来（驱动/会话不支持）→ 本条退回软件编码，不让整批全废
+        if enc != "libx264":
+            ok, err = run_ffmpeg(src, tmp, vf, info, args.crf, force_br, "libx264", th)
+            if ok:
+                err = ""
+        if not ok:
+            tmp.unlink(missing_ok=True)
+            return dict(file=str(src), status="failed", reason=f"转码失败：{err}",
+                        target=f"{target[0]}x{target[1]}")
 
     # 校验全部通过才覆盖原片；不通过就删掉半成品，原视频一动不动
     good, why = verify(tmp, target, info["dur"])
+    if not good and "码率" in why and force_br is None:
+        # 变码率模式在低动态片段上可能压到 516k 以下 → 用固定码率重来一次
+        tmp.unlink(missing_ok=True)
+        ok, err = run_ffmpeg(src, tmp, vf, info, args.crf, 900_000, enc, th)
+        if not ok:
+            tmp.unlink(missing_ok=True)
+            return dict(file=str(src), status="failed", reason=f"转码失败：{err}",
+                        target=f"{target[0]}x{target[1]}")
+        good, why = verify(tmp, target, info["dur"])
+
     if not good:
         tmp.unlink(missing_ok=True)
         return dict(file=str(src), status="failed", reason=f"校验未过：{why}",
@@ -280,14 +403,12 @@ def process(src: Path, args, info: dict, kind: str, bad: list[str]) -> dict:
 
 
 def run_ffmpeg_aac(src: Path, dst: Path, vf: str, info: dict,
-                   crf: int, force_br: int | None) -> tuple[bool, str]:
-    cmd = [str(FFMPEG), "-y", "-hide_banner", "-loglevel", "error",
-           "-i", str(src), "-map", "0:v:0", "-map", "0:a:0",
-           "-vf", vf, "-c:v", "libx264", "-preset", "medium",
-           "-profile:v", "high", "-pix_fmt", "yuv420p"]
-    cmd += (["-b:v", str(force_br), "-minrate", "600k",
-             "-maxrate", str(int(force_br * 1.5)), "-bufsize", str(force_br * 3)]
-            if force_br else ["-crf", str(crf)])
+                   crf: int, force_br: int | None,
+                   enc: str = "libx264", threads: int = 0) -> tuple[bool, str]:
+    cmd = [str(FFMPEG), "-y", "-hide_banner", "-loglevel", "error"]
+    cmd += in_args(enc)
+    cmd += ["-i", str(src), "-map", "0:v:0", "-map", "0:a:0",
+            "-vf", vf] + venc_args(enc, crf, force_br, threads)
     cmd += ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(dst)]
     r = subprocess.run(cmd, capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
@@ -316,9 +437,49 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="只体检，不改文件")
     ap.add_argument("--force", action="store_true", help="合规的也重新编码（默认跳过）")
     ap.add_argument("--include-clean", action="store_true", help="也处理 _去水印版")
-    ap.add_argument("--crf", type=int, default=18, help="x264 质量（默认 18，越小越清晰）")
+    ap.add_argument("--crf", type=int, default=18, help="画面质量（默认 18，越小越清晰）")
     ap.add_argument("--jobs", type=int, default=4, help="并发转码数（默认 4）")
+    ap.add_argument("--encoder", choices=("auto", "nvenc", "mf", "libx264"), default="auto",
+                    help="视频编码器：auto=优先显卡（nvenc→mf），实在不行才 CPU")
+    ap.add_argument("--threads", type=int, default=0,
+                    help="libx264 每个进程的线程上限（默认 0=自动，按并发数摊分 CPU）")
     args = ap.parse_args()
+
+    # ---- 编码器与线程：这是「CPU 被拉满」的唯一开关 ----
+    if args.encoder == "auto":
+        if nvenc_available():
+            args.encoder_resolved = "nvenc"
+        elif mf_available():
+            args.encoder_resolved = "mf"
+        else:
+            args.encoder_resolved = "libx264"
+    elif args.encoder == "nvenc":
+        args.encoder_resolved = "nvenc" if nvenc_available() else (
+            "mf" if mf_available() else "libx264")
+        if args.encoder_resolved != "nvenc":
+            print(f"⚠ NVENC 不可用（多半是显卡驱动版本低于 ffmpeg 要求），改用 "
+                  f"{args.encoder_resolved}")
+    elif args.encoder == "mf":
+        args.encoder_resolved = "mf" if mf_available() else "libx264"
+        if args.encoder_resolved != "mf":
+            print("⚠ h264_mf 不可用，退回 libx264")
+    else:
+        args.encoder_resolved = "libx264"
+
+    ncpu = os.cpu_count() or 8
+    if args.threads > 0:
+        args.threads_resolved = args.threads
+    else:
+        # 只给一半 CPU 用，并且单个进程不超过 6 线程；4 并发 × 3 线程 = 12/24，
+        # 留出余量给浏览器和其它程序，不再把机器拖死
+        args.threads_resolved = max(1, min(6, ncpu // (max(1, args.jobs) * 2)))
+    if args.encoder_resolved == "mf":
+        print(f"编码器：h264_mf（GPU/MediaFoundation，目标 {DEFAULT_GPU_BITRATE//1000}k，"
+              f"CPU 只做解码）")
+    elif args.encoder_resolved == "nvenc":
+        print("编码器：h264_nvenc（GPU，CPU 几乎不占用）")
+    else:
+        print(f"编码器：libx264（CPU，每进程 {args.threads_resolved} 线程）")
 
     for exe in (FFMPEG, FFPROBE):
         if not exe.exists():
