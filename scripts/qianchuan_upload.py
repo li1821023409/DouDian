@@ -46,6 +46,7 @@ SCRIPTS = PROJ / "scripts"
 LIB_PATH = "/tools/creative-management/video-library"
 LIB_FALLBACK = "https://qianchuan.jinritemai.com/tools/creative-management/video-library"
 REPORT = ROOT / "_千川上传清单.json"
+TAG_TIMEOUT = 600        # 打标签子进程硬超时（秒）；正常 10 条约 70 秒
 
 # 同目录的公用模块：解 evaluate 的 5000 字节截断
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -626,10 +627,18 @@ def run_tagging(only: str = "") -> int:
     """
     title = f"「{only}」" if only else "（全部商品）"
     print(f"\n{'=' * 56}\n▶ 按商品打标签 {title}（qianchuan_tag.py）\n{'=' * 56}", flush=True)
-    cmd = [sys.executable, str(SCRIPTS / "qianchuan_tag.py")]
+    cmd = [sys.executable, "-u", str(SCRIPTS / "qianchuan_tag.py")]
     if only:
         cmd += ["--only", only]
-    return subprocess.run(cmd, cwd=str(PROJ)).returncode
+    # 打标签偶发卡死：页面停在半开的弹窗上时，evaluate 会一直等不到返回，
+    # 实测空转 15 分钟（CPU 累计只有 1 秒）。给个硬超时，卡住就报失败，
+    # 让人用 `qianchuan_tag.py --only <商品>` 单独重跑，不要拖住整条流水线。
+    try:
+        return subprocess.run(cmd, cwd=str(PROJ), timeout=TAG_TIMEOUT).returncode
+    except subprocess.TimeoutExpired:
+        print(f"✗ 打标签超过 {TAG_TIMEOUT}s 未完成（页面卡在弹窗上），已放弃。", flush=True)
+        print(f"  单独重跑：python scripts\\qianchuan_tag.py --only \"{only}\"", flush=True)
+        return 2
 
 
 def run_per_product(root: Path, todo: list[Path], args) -> int:
