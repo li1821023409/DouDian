@@ -158,9 +158,11 @@ def main():
                     help="结束排名（含）。0 表示到最后。例：15")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--out", default=OUT_ROOT)
+    ap.add_argument("--json", default=RANK_JSON,
+                    help="抓取结果文件（默认全站榜单；搜索流程会传自己的文件）")
     args = ap.parse_args()
 
-    data = json.load(open(RANK_JSON, encoding="utf-8"))
+    data = json.load(open(args.json, encoding="utf-8"))
     all_items = data["items"]
 
     lo = max(1, args.from_rank)
